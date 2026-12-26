@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# claude-keep: back up Claude Code session transcripts (jsonl) before cleanup removes them.
+# One file, bash only (works with macOS bash 3.2). It never deletes anything.
+#
+#   claude-keep backup [--to DIR]      copy new and changed sessions into DIR
+#   claude-keep list [--to DIR]        show what is backed up
+#   claude-keep restore ID [--to DIR] [--force]
+#   claude-keep status [--to DIR]      check cleanupPeriodDays and what is not backed up yet
+#   claude-keep install-mac [--to DIR] print a launchd plist (does not load it)
+#
+# Env: CLAUDE_DIR (default ~/.claude), KEEP_DIR (default ~/claude-keep-backup)
+
+set -u
+
+CLAUDE_DIR="${CLAUDE_DIR:-$HOME/.claude}"
+KEEP_DIR="${KEEP_DIR:-$HOME/claude-keep-backup}"
+SRC="$CLAUDE_DIR/projects"
+SETTINGS="$CLAUDE_DIR/settings.json"
+
+LISTFILE="$(mktemp)" || exit 1
+trap 'rm -f "$LISTFILE"' EXIT
+
+die() { echo "claude-keep: $*" >&2; exit 1; }
+
+usage() {
+  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift
+ID=""
+FORCE=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --to) [ $# -ge 2 ] || die "--to needs a folder"; KEEP_DIR="$2"; shift 2 ;;
+    --force) FORCE=1; shift ;;
+    -*) die "unknown option: $1" ;;
+    *) if [ -z "$ID" ]; then ID="$1"; shift; else die "unexpected argument: $1"; fi ;;
+  esac
+done
+
+# print the cleanupPeriodDays value, or nothing. Plain grep, no JSON parser.
+read_days() {
+  [ -f "$SETTINGS" ] || return 0
+  grep -o '"cleanupPeriodDays"[[:space:]]*:[[:space:]]*[0-9][0-9]*' "$SETTINGS" 2>/dev/null \
+    | head -n 1 | grep -o '[0-9][0-9]*$'
+}
+
+do_backup() {
+  [ -d "$SRC" ] || die "no sessions folder at $SRC (set CLAUDE_DIR if Claude Code keeps data elsewhere)"
+  mkdir -p "$KEEP_DIR/projects" || die "cannot create $KEEP_DIR"
+  new=0; updated=0; same=0; kept=0; odd=0
+  find "$SRC" -type f -name '*.jsonl' > "$LISTFILE" 2>/dev/null
+  while IFS= read -r f; do
+    rel="${f#$SRC/}"
+    dest="$KEEP_DIR/projects/$rel"
+    mkdir -p "$(dirname "$dest")" || continue
+    # a file whose first character is not { is probably damaged: copy it anyway, but say so
+    if [ -s "$f" ] && [ "$(head -c 1 "$f")" != "{" ]; then
+      odd=$((odd + 1)); echo "warning: $rel does not start with { (copied anyway)" >&2
+    fi
+    if [ ! -e "$dest" ]; then
+      cp -p "$f" "$dest" && new=$((new + 1))
+    elif cmp -s "$f" "$dest"; then
+      same=$((same + 1))
+    elif [ "$f" -nt "$dest" ] && [ "$(wc -c < "$f")" -ge "$(wc -c < "$dest")" ]; then
+      cp -p "$f" "$dest" && updated=$((updated + 1))
+    else
+      # source is older or smaller than our copy: keep our copy, it may be the only whole one
+      kept=$((kept + 1))
+    fi
+  done < "$LISTFILE"
+  echo "backup to $KEEP_DIR: $new new, $updated updated, $same unchanged, $kept kept (backup copy was newer or bigger), $odd odd"
+}
+
+find_backups() { # $1 = id or prefix
+  find "$KEEP_DIR/projects" -type f -name "$1*.jsonl" 2>/dev/null
+}
+
+do_list() {
+  [ -d "$KEEP_DIR/projects" ] || die "nothing backed up yet in $KEEP_DIR (run: claude-keep backup)"
+  n=0
+  find "$KEEP_DIR/projects" -type f -name '*.jsonl' 2>/dev/null | sort > "$LISTFILE"
+  while IFS= read -r f; do
+    rel="${f#$KEEP_DIR/projects/}"
+    id="$(basename "$f" .jsonl)"
+    proj="$(dirname "$rel")"
+    size="$(wc -c < "$f" | tr -d ' ')"
+    when="$(ls -l "$f" | awk '{print $6, $7, $8}')"
+    echo "$id  $when  ${size}B  $proj"
+    n=$((n + 1))
+  done < "$LISTFILE"
+  echo "$n sessions in $KEEP_DIR"
+}
+
+do_restore() {
+  [ -n "$ID" ] || die "usage: claude-keep restore SESSION-ID [--force]"
+  matches="$(find_backups "$ID")"
+  [ -n "$matches" ] || die "no backed up session starts with: $ID"
+  count="$(printf '%s\n' "$matches" | wc -l | tr -d ' ')"
+  [ "$count" -eq 1 ] || { echo "more than one match, use a longer id:" >&2; printf '%s\n' "$matches" >&2; exit 1; }
+  rel="${matches#$KEEP_DIR/projects/}"
+  dest="$SRC/$rel"
+  if [ -e "$dest" ] && [ "$FORCE" -ne 1 ]; then
+    die "$dest already exists, not overwriting (use --force)"
+  fi
+  mkdir -p "$(dirname "$dest")" || die "cannot create folder for $dest"
+  cp -p "$matches" "$dest" || die "copy failed"
+  echo "restored $rel"
+}
+
+do_status() {
+  days="$(read_days)"
+  if [ ! -f "$SETTINGS" ]; then
+    echo "WARNING: no settings.json at $SETTINGS, so cleanupPeriodDays is the default (30 days)."
+  else
+    open="$(tr -cd '{' < "$SETTINGS" | wc -c | tr -d ' ')"
+    close="$(tr -cd '}' < "$SETTINGS" | wc -c | tr -d ' ')"
+    first="$(tr -d ' \t\r\n' < "$SETTINGS" | head -c 1)"
+    if [ "$first" != "{" ] || [ "$open" != "$close" ]; then
+      echo "WARNING: $SETTINGS looks broken (braces do not match). A setting in it may be ignored, so assume the default 30 days."
+    fi
+    if [ -z "$days" ]; then
+      echo "WARNING: cleanupPeriodDays is not set, so the default (30 days) applies."
+    elif [ "$days" -le 30 ]; then
+      echo "WARNING: cleanupPeriodDays is $days. Sessions older than that can be removed."
+    else
+      echo "ok: cleanupPeriodDays is $days."
+    fi
+  fi
+  if [ ! -d "$SRC" ]; then
+    echo "no sessions folder at $SRC"
+    return 0
+  fi
+  total=0; missing=0
+  find "$SRC" -type f -name '*.jsonl' > "$LISTFILE" 2>/dev/null
+  while IFS= read -r f; do
+    total=$((total + 1))
+    rel="${f#$SRC/}"
+    [ -e "$KEEP_DIR/projects/$rel" ] || missing=$((missing + 1))
+  done < "$LISTFILE"
+  echo "$total sessions found, $missing not backed up in $KEEP_DIR"
+  [ "$missing" -gt 0 ] && echo "run: claude-keep backup"
+  return 0
+}
+
+do_install_mac() {
+  self="$0"
+  case "$self" in /*) ;; *) self="$(cd "$(dirname "$self")" && pwd)/$(basename "$self")" ;; esac
+  cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.claude-keep</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>$self</string>
+    <string>backup</string>
+    <string>--to</string>
+    <string>$KEEP_DIR</string>
+  </array>
+  <key>StartCalendarInterval</key>
+  <dict><key>Hour</key><integer>12</integer><key>Minute</key><integer>0</integer></dict>
+  <key>StandardErrorPath</key><string>/tmp/claude-keep.err</string>
+</dict>
+</plist>
+EOF
+  {
+    echo "# Nothing was installed. To run it daily at 12:00:"
+    echo "#   claude-keep install-mac > ~/Library/LaunchAgents/local.claude-keep.plist"
+    echo "#   launchctl load ~/Library/LaunchAgents/local.claude-keep.plist"
+  } >&2
+}
+
+case "$cmd" in
+  backup) do_backup ;;
+  list) do_list ;;
+  restore) do_restore ;;
+  status) do_status ;;
+  install-mac) do_install_mac ;;
+  ""|-h|--help|help) usage ;;
+  *) die "unknown command: $cmd (try --help)" ;;
+esac
